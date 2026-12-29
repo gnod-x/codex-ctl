@@ -1,0 +1,7 @@
+interface:
+  display_name: "Codex Control"
+  short_description: "Delegate and review engineering work in a local Codex thread"
+  default_prompt: "Use $codex-ctl to delegate a scoped change, inspect the diff and verify the result."
+
+policy:
+  allow_implicit_invocation: false

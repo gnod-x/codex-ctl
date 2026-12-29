@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PIP_NO_CACHE_DIR: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Prepare the build backend in a temporary environment
+        run: |
+          python -m venv "$RUNNER_TEMP/ctl-venv"
+          "$RUNNER_TEMP/ctl-venv/bin/python" -m pip install --no-deps "setuptools>=77"
+
+      - name: Test with the offline app-server double
+        run: python -B -m unittest discover -v -s tests
+
+      - name: Compile sources and tests
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/bytecode
+        run: python -B -m py_compile bin/codex-ctl src/codex_ctl/*.py tests/*.py
+
+      - name: Verify an offline install
+        env:
+          PIP_NO_INDEX: "1"
+        run: |
+          source "$RUNNER_TEMP/ctl-venv/bin/activate"
+          python -m pip install --no-build-isolation --no-deps .
+          cd "$RUNNER_TEMP"
+          codex-ctl --version
+          codex-ctl --help
+          python -B -m codex_ctl --version
