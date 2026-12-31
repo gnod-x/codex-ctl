@@ -37,6 +37,14 @@ class TrackerTests(OfflineCase):
         self.assertEqual(self.out.getvalue(), "one!\n\ntwo\n\nthree")
         self.assertEqual(self.tracker.snapshot()["delta_text"], self.out.getvalue())
 
+    def test_target_deltas_and_retry_notifications_are_counted(self):
+        self.notify("item/agentMessage/delta", itemId="message", delta="reply")
+        self.notify("error", turnId="other", error={"message": "unrelated"}, willRetry=True)
+        self.notify("error", error={"message": "retrying"}, willRetry=True)
+        state = self.tracker.snapshot()
+        self.assertIsNotNone(state["last_delta_at"])
+        self.assertEqual(state["retries"], 1)
+
     def test_final_answer_wins_over_commentary(self):
         self.item("agentMessage", phase="commentary", text="working")
         self.item("agentMessage", phase="final_answer", text="answer")
@@ -77,6 +85,102 @@ class TrackerTests(OfflineCase):
         self.notify("thread/compacted")
         self.assertEqual(self.tracker.snapshot()["compacted_count"], 2)
         self.assertEqual(self.logs.getvalue().count("compaction:"), 2)
+
+    def test_anonymous_compactions_count_again_after_real_progress(self):
+        for kind in ("agentMessage", "commandExecution", "fileChange"):
+            self.notify("thread/compacted")
+            self.notify("thread/compacted")
+            self.item(kind)
+        self.item("contextCompaction", "one")
+        self.notify("thread/compacted")
+        self.notify("thread/compacted")
+        self.notify("item/agentMessage/delta", itemId="progress", delta="work")
+        self.notify("thread/compacted")
+        self.item("contextCompaction", "two")
+        self.assertEqual(self.tracker.snapshot()["compacted_count"], 5)
+
+    def test_compaction_pairing_across_progress_all_orders(self):
+        traces = (
+            ["n", "n", "a", "a", "b", "n"],
+            ["n", "p", "n", "a", "b"],
+            ["a", "n", "p", "b", "n"],
+        )
+        for trace in traces:
+            with self.subTest(trace=trace):
+                tracker = TurnTracker("target")
+                tracker.bind_turn("current")
+                for event in trace:
+                    if event == "n":
+                        tracker.on_notification("thread/compacted", {"threadId": "target"})
+                    elif event == "p":
+                        tracker.on_notification("item/agentMessage/delta", {
+                            "threadId": "target", "itemId": "progress", "delta": "work",
+                        })
+                    else:
+                        tracker.on_notification("item/completed", {
+                            "threadId": "target", "item": {
+                                "type": "contextCompaction", "id": event,
+                            },
+                        })
+                self.assertEqual(tracker.snapshot()["compacted_count"], 2)
+
+    def test_file_change_duplicate_is_counted_once(self):
+        params = {"threadId": "target", "item": {
+            "id": "file-change", "type": "fileChange", "status": "completed",
+            "changes": [{"path": "example"}],
+        }}
+        self.tracker.on_notification("item/completed", params)
+        self.tracker.on_notification("item/completed", params)
+        self.assertEqual(self.tracker.snapshot()["files_changed"], 1)
+
+    def test_compaction_binds_new_turn_before_stale_anonymous_notification(self):
+        tracker = TurnTracker("target", compact_only=True, ignore_turn_ids={"historical"})
+        tracker.on_notification("turn/started", {
+            "threadId": "target",
+            "turn": {"id": "new-turn", "status": "inProgress", "items": []},
+        })
+        self.assertEqual(tracker.snapshot()["turn_id"], "new-turn")
+        tracker.on_notification("thread/compacted", {
+            "threadId": "target", "turnId": "historical",
+        })
+        self.assertFalse(tracker.done.is_set())
+        tracker.on_notification("thread/compacted", {
+            "threadId": "target", "turnId": "new-turn",
+        })
+        self.assertTrue(tracker.done.is_set())
+        self.assertEqual(tracker.snapshot()["status"], "compacted")
+        self.assertEqual(tracker.snapshot()["compacted_count"], 1)
+
+    def test_tools_heartbeat_and_completion(self):
+        self.item("mcpToolCall", "a", started=True, server="docs", tool="lookup")
+        self.item("collabAgentToolCall", "b", started=True, tool="wait")
+        self.tracker.progress(time.monotonic() + 2, 2, 1)
+        self.assertIn("active_tool=docs/lookup, wait", self.logs.getvalue())
+        self.item("mcpToolCall", "a", status="failed")
+        self.item("collabAgentToolCall", "b")
+        self.assertIn("mcpToolCall(failed): docs/lookup", self.logs.getvalue())
+        self.assertEqual(self.tracker.snapshot()["active_tools"], {})
+
+    def test_failed_items_and_review_context(self):
+        self.item("commandExecution", status="declined", command="test", exitCode=None)
+        self.item("commandExecution", status="failed", command="test", exitCode=4)
+        self.item("fileChange", changes=[{}, {}], status="failed")
+        self.item("fileChange", changes=[{}], status="completed")
+        self.assertEqual(self.tracker.snapshot()["files_changed"], 1)
+        for action in ({"argv": ["echo", "example"]}, {"host": "example.org"}):
+            self.notify("item/autoApprovalReview/completed", review={"status": "denied"}, action=action)
+        for marker in ("cmd(status=declined", "cmd(exit=4", "fileChange(status=failed): 2",
+                       "action=echo example", "action=example.org"):
+            self.assertIn(marker, self.logs.getvalue())
+
+    def test_review_output_overrides_commentary_but_yields_to_final_answer(self):
+        self.item("agentMessage", text="progress")
+        self.item("exitedReviewMode", review="review result")
+        self.item("agentMessage", phase="commentary", text="more progress")
+        self.assertEqual(self.tracker.snapshot()["final_text"], "review result")
+        self.item("agentMessage", phase="final_answer", text="answer")
+        self.item("exitedReviewMode", review="ignored")
+        self.assertEqual(self.tracker.snapshot()["final_text"], "answer")
 
     def test_review_reason_is_short_and_approved_is_silent(self):
         self.notify("item/autoApprovalReview/completed", review={"status": "approved"})

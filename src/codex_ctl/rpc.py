@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import threading
 from collections import deque
@@ -50,7 +51,7 @@ class AppServerClient:
         self._pending: dict[int, Future[Any]] = {}
         self._closed = False
         self._eof = False
-        self._stderr: deque[str] = deque(maxlen=5)
+        self._stderr: deque[str] = deque(maxlen=25)
 
         transport = ["proxy", "--sock", sock_path] if sock_path else ["--stdio"]
         self._proc = subprocess.Popen(
@@ -78,7 +79,7 @@ class AppServerClient:
                         self._stderr.append(line.strip()[-1000:])
 
     def _write(self, message: Json) -> None:
-        line = json.dumps(message, ensure_ascii=False) + "\n"
+        line = json.dumps(message, ensure_ascii=False, allow_nan=False) + "\n"
         with self._write_lock:
             stdin = self._proc.stdin
             if stdin is None or stdin.closed:
@@ -100,7 +101,9 @@ class AppServerClient:
                 reply["result"] = result
         except Exception as exc:
             reply["error"] = {"code": -32000, "message": str(exc)}
-        self._write(reply)
+        # A late request can race stdin shutdown. Keep draining notifications.
+        with suppress(OSError, RuntimeError):
+            self._write(reply)
 
     def _dispatch(self, message: Json) -> None:
         if "id" in message and ("result" in message or "error" in message):
@@ -194,28 +197,62 @@ class AppServerClient:
     def initialize(self) -> Json:
         info = {"name": "codex-ctl", "title": "codex-ctl", "version": __version__}
         result = self.request("initialize", {"clientInfo": info}, timeout=15)
-        self.notify("initialized", {})
+        self.notify("initialized")
         return result
 
-    def close(self) -> None:
-        with self._lock:
-            if self._closed:
+    def _stop_process(self, *, force: bool) -> None:
+        if os.name == "posix":
+            # The session leader can exit while descendants still own our pipes.
+            with suppress(OSError):
+                os.killpg(self._proc.pid, signal.SIGKILL if force else signal.SIGTERM)
                 return
-            self._closed = True
+        with suppress(OSError):
+            if force:
+                self._proc.kill()
+            else:
+                self._proc.terminate()
+
+    def _join_readers(self, timeout: float) -> bool:
+        self._reader.join(timeout=timeout)
+        self._stderr_thread.join(timeout=timeout)
+        return not (self._reader.is_alive() or self._stderr_thread.is_alive())
+
+    def _shutdown(self) -> None:
         with self._write_lock, suppress(OSError):
             if self._proc.stdin:
                 self._proc.stdin.close()
         try:
             self._proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            self._proc.terminate()
+            self._stop_process(force=False)
             try:
                 self._proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
+                self._stop_process(force=True)
+                self._proc.wait(timeout=2)
+        if not self._join_readers(0.25) and os.name == "posix":
+            self._stop_process(force=False)
+            if not self._join_readers(0.5):
+                self._stop_process(force=True)
+                self._join_readers(1)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            self._shutdown()
+        except BaseException:
+            # A signal can interrupt the graceful wait. Reap the child and
+            # close inherited pipes before propagating the original exception.
+            self._stop_process(force=True)
+            with suppress(OSError):
                 self._proc.kill()
-                self._proc.wait()
-        self._reader.join(timeout=1)
-        self._stderr_thread.join(timeout=1)
+            with suppress(OSError, subprocess.TimeoutExpired):
+                self._proc.wait(timeout=2)
+            self._join_readers(1)
+            raise
 
     def __enter__(self) -> AppServerClient:
         return self

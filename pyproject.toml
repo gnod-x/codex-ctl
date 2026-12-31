@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-ctl"
-version = "0.1.0"
+version = "0.2.0"
 description = "Run, observe, and resume local Codex threads from a terminal or orchestrator"
 readme = "README.md"
 license = {file = "LICENSE"}

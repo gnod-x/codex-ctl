@@ -43,6 +43,11 @@ class CliTests(OfflineCase):
         self.assertIn("invalid CODEX_CTL_IDLE_TIMEOUT, using 600", result.stderr)
         self.assertNotIn("CODEX_CTL_HEARTBEAT", result.stderr)
         self.assertIn("60", result.stdout)
+        quiet = self.cli(
+            "start", "-q", "--help", CODEX_CTL_TIMEOUT="bad",
+            CODEX_CTL_IDLE_TIMEOUT="-4", CODEX_CTL_HEARTBEAT="bad",
+        )
+        self.assertEqual(quiet.stderr, "")
 
     def test_zero_timers_are_valid_and_negative_flags_are_rejected(self):
         result = self.cli(
@@ -71,7 +76,7 @@ class CliTests(OfflineCase):
         self.assertTrue(self.params("thread/read")["includeTurns"])
         self.assertEqual(self.cli("read", "thread-test", "--last-assistant").stdout, "Last reply\n")
         data = json.loads(self.cli("read", "thread-test", "--json").stdout)
-        self.assertNotIn("turns", data)
+        self.assertEqual(data["turns"], [])
 
     def test_start_defaults_and_progress(self):
         result = self.cli("start", "hello", CODEX_CTL_MODEL="", CODEX_CTL_EFFORT="")

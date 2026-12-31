@@ -1,8 +1,12 @@
+import os
+import signal
+import subprocess
 import sys
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tests import OfflineCase
@@ -72,7 +76,7 @@ class RpcTests(OfflineCase):
             for future in futures:
                 with self.assertRaisesRegex(RuntimeError, "EOF"):
                     future.result(timeout=0.5)
-        self.assertEqual(tails, ["\n".join(f"crash {num}" for num in range(3, 8))])
+        self.assertEqual(tails, ["\n".join(f"crash {num}" for num in range(3, 28))])
         with self.assertRaisesRegex(RuntimeError, "EOF"):
             client.request("test/never")
 
@@ -84,6 +88,61 @@ class RpcTests(OfflineCase):
         self.assertEqual(tails, [])
         with self.assertRaises(RuntimeError):
             client.request("test/notify")
+
+    def test_late_request_after_stdin_close_does_not_discard_notifications(self):
+        events = []
+        client = self.connect(on_notification=lambda method, data: events.append(data["text"]))
+        client.request("test/late")
+        client.close()
+        self.assertEqual(events, ["after close"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups")
+    def test_close_escalates_for_group_and_falls_back_on_permission_error(self):
+        for denied in (False, True):
+            with self.subTest(denied=denied):
+                client = self.connect()
+                proc = client._proc
+                expired = subprocess.TimeoutExpired("test-server", 0)
+                with (
+                    patch.object(proc, "wait", side_effect=[expired, expired, 0]),
+                    patch.object(proc, "poll", return_value=None),
+                    patch("os.killpg", side_effect=PermissionError if denied else None) as group,
+                    patch.object(proc, "terminate") as terminate,
+                    patch.object(proc, "kill") as kill,
+                ):
+                    client.close()
+                proc.wait(timeout=2)
+                self.assertEqual(group.call_args_list, [
+                    call(proc.pid, signal.SIGTERM), call(proc.pid, signal.SIGKILL),
+                ])
+                self.assertEqual(terminate.called, denied)
+                self.assertEqual(kill.called, denied)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups")
+    def test_close_interrupt_force_kills_exited_leader_group_and_child(self):
+        client = self.connect()
+        proc = client._proc
+        with (
+            patch.object(client, "_shutdown", side_effect=KeyboardInterrupt("signal")),
+            patch.object(client, "_stop_process") as stop_group,
+            patch.object(proc, "kill") as kill,
+            patch.object(proc, "wait", return_value=0),
+            patch.object(client, "_join_readers", return_value=True),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                client.close()
+        stop_group.assert_called_once_with(force=True)
+        kill.assert_called_once()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups")
+    def test_group_escalation_runs_after_leader_exit(self):
+        client = self.connect()
+        with (
+            patch.object(client._proc, "poll", return_value=0),
+            patch("os.killpg") as kill_group,
+        ):
+            client._stop_process(force=True)
+        kill_group.assert_called_once_with(client._proc.pid, signal.SIGKILL)
 
     def test_broken_or_missing_interactive_handler_sends_error(self):
         def broken(*args):

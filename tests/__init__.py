@@ -17,10 +17,12 @@ sys.path.insert(0, str(ROOT / "src"))
 
 class OfflineCase(unittest.TestCase):
     def setUp(self):
-        self.work = Path(self.enterContext(tempfile.TemporaryDirectory(dir=ROOT)))
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.trace = self.work / "requests.jsonl"
         self.sessions = self.work / "sessions"
         self.sessions.mkdir()
+        self.socket = self.work / "test.sock"
+        self.socket.touch()
         self.enterContext(patch.dict(os.environ))
         for key in list(os.environ):
             if key.startswith(("CODEX_CTL_", "FAKE_")):
@@ -28,6 +30,7 @@ class OfflineCase(unittest.TestCase):
         os.environ.update(
             CODEX_CTL_BIN=str(FAKE),
             CODEX_CTL_SESSIONS_ROOT=str(self.sessions),
+            CODEX_CTL_SOCKET=str(self.socket),
             FAKE_LOG=str(self.trace),
             PYTHONDONTWRITEBYTECODE="1",
         )
